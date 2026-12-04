@@ -1,18 +1,17 @@
 /*
  * Pingu Typing BLE Beacon for ZMK Central (OffsetKey Right)
  *
- * Broadcasts a 6-byte Manufacturer Specific Data payload on every keypress:
+ * Uses standard Legacy Non-Connectable BLE advertising (NO BT_EXT_ADV!)
+ * so it never conflicts with ZMK's Bluetooth controller or RAM budget.
+ *
+ * Payload (6-byte Manufacturer Specific Data):
  *   [0..1] = 0xFF, 0xFF (Custom Company ID)
  *   [2..3] = 'P' (0x50), 'G' (0x47)
  *   [4]    = seq (1..255, increments per keypress)
  *   [5]    = hand (1 = Left, 2 = Right, 3 = Both/Thumb)
- *
- * Uses a dedicated non-connectable Extended Advertising set so it never
- * interferes with ZMK's primary BLE HID profiles or USB connection.
  */
 
 #include <zephyr/kernel.h>
-#include <zephyr/init.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/logging/log.h>
 
@@ -21,58 +20,63 @@
 
 LOG_MODULE_REGISTER(pingu_beacon, CONFIG_ZMK_LOG_LEVEL);
 
-static struct bt_le_ext_adv *s_adv_set = NULL;
 static uint8_t s_mfg_data[6] = { 0xFF, 0xFF, 0x50, 0x47, 0x00, 0x01 };
 static uint8_t s_seq = 0;
+static bool s_pingu_adv_active = false;
+
+static void pingu_adv_stop_handler(struct k_work *work)
+{
+    ARG_UNUSED(work);
+    if (s_pingu_adv_active) {
+        (void)bt_le_adv_stop();
+        s_pingu_adv_active = false;
+    }
+}
+
+static K_WORK_DELAYABLE_DEFINE(s_pingu_stop_work, pingu_adv_stop_handler);
 
 static void pingu_adv_work_handler(struct k_work *work)
 {
     ARG_UNUSED(work);
 
-    if (!s_adv_set) {
-        struct bt_le_adv_param param = BT_LE_ADV_PARAM_INIT(
-            BT_LE_ADV_OPT_NONE,
-            BT_GAP_ADV_FAST_INT_MIN_1, /* 30 ms */
-            BT_GAP_ADV_FAST_INT_MAX_1, /* 60 ms */
-            NULL
-        );
-        int err = bt_le_ext_adv_create(&param, NULL, &s_adv_set);
-        if (err) {
-            LOG_WRN("Failed to create Pingu ext adv set (%d)", err);
-            return;
-        }
+    /* Never touch BLE during early boot so USB/OLED/split always initialize cleanly */
+    if (k_uptime_get() < 4000 || !bt_is_ready()) {
+        return;
     }
 
     struct bt_data ad[] = {
         BT_DATA(BT_DATA_MANUFACTURER_DATA, s_mfg_data, sizeof(s_mfg_data)),
     };
 
-    (void)bt_le_ext_adv_stop(s_adv_set);
-    int err = bt_le_ext_adv_set_data(s_adv_set, ad, ARRAY_SIZE(ad), NULL, 0);
-    if (err) {
-        LOG_WRN("Failed to set Pingu adv data (%d)", err);
-        return;
+    if (s_pingu_adv_active) {
+        int err = bt_le_adv_update_data(ad, ARRAY_SIZE(ad), NULL, 0);
+        if (err) {
+            s_pingu_adv_active = false;
+        } else {
+            k_work_reschedule(&s_pingu_stop_work, K_MSEC(90));
+            return;
+        }
     }
 
-    /* Burst 3 advertising packets and automatically stop to save battery */
-    struct bt_le_ext_adv_start_param start_param = {
-        .timeout = 0,
-        .num_events = 3,
-    };
-    err = bt_le_ext_adv_start(s_adv_set, &start_param);
-    if (err && err != -EALREADY) {
-        LOG_WRN("Failed to start Pingu adv (%d)", err);
+    const struct bt_le_adv_param param = BT_LE_ADV_PARAM_INIT(
+        0, /* Non-connectable legacy ADV_NONCONN_IND */
+        BT_GAP_ADV_FAST_INT_MIN_1,
+        BT_GAP_ADV_FAST_INT_MAX_1,
+        NULL
+    );
+
+    int err = bt_le_adv_start(&param, ad, ARRAY_SIZE(ad), NULL, 0);
+    if (err == 0) {
+        s_pingu_adv_active = true;
+        k_work_reschedule(&s_pingu_stop_work, K_MSEC(90));
     }
+    /* If err == -EALREADY, ZMK's own connectable adv is running; leave it untouched */
 }
 
 static K_WORK_DEFINE(s_pingu_adv_work, pingu_adv_work_handler);
 
 static uint8_t classify_hand(uint32_t position)
 {
-    /* OffsetKey split layout: roughly 14-15 columns per row;
-     * lower half of each row = left hand, upper half = right hand.
-     * Bottom thumb/space keys (position >= 68) trigger both flippers.
-     */
     if (position >= 68) {
         return 3; /* Both flippers (Space / Thumb cluster) */
     }
