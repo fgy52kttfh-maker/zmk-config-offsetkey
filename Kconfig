@@ -1,8 +1,8 @@
 config PINGU_BEACON
     bool "Broadcast keypress events via BLE beacon for ESP32 Pingu companion"
-    depends on ZMK_SPLIT_ROLE_CENTRAL && BT && BT_EXT_ADV
+    depends on ZMK_SPLIT_ROLE_CENTRAL && BT
     default n
     help
-      Sends a tiny non-connectable BLE extended advertising burst (Manufacturer
+      Sends a tiny non-connectable legacy BLE advertising burst (Manufacturer
       Specific Data) on every keypress so an ESP32 desk companion can animate
-      Pingu typing without occupying any BLE HID profile or PC software.
+      Pingu typing without enabling BT_EXT_ADV or occupying any BLE HID profile.
